@@ -27,6 +27,17 @@ NOTION_FOLLOWERS_DATABASE_ID = os.environ.get("NOTION_FOLLOWERS_DATABASE_ID")
 NOTION_VERSION = "2022-06-28"
 
 
+def make_title(caption, limit=100):
+    """Robi z długiego opisu filmu krótki tytuł (Notion pozwala max 2000 znaków)."""
+    caption = (caption or "").strip()
+    first_line = caption.split("\n")[0]
+    # utnij przed pierwszym hashtagiem; jeśli opis zaczyna się od hashtagów, weź całą linijkę
+    title = first_line.split("#")[0].strip() or first_line
+    if not title:
+        return "Bez tytułu"
+    return title if len(title) <= limit else title[:limit - 1] + "…"
+
+
 def get_access_token():
     """Wymienia refresh_token na świeży access_token (ważny 24h)."""
     url = "https://open.tiktokapis.com/v2/oauth/token/"
@@ -137,7 +148,7 @@ def create_notion_page(title, post_url, publish_date, views, likes, comments, sh
     payload = {
         "parent": {"database_id": NOTION_DATABASE_ID},
         "properties": {
-            "Content name": {"title": [{"text": {"content": title or "Bez tytułu"}}]},
+            "Content name": {"title": [{"text": {"content": make_title(title)}}]},
             "Status": {"status": {"name": "Opublikowane"}},
             "Data publikacji": {"date": {"start": publish_date}},
             "Post URL": {"url": post_url},
