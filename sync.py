@@ -27,43 +27,113 @@ NOTION_FOLLOWERS_DATABASE_ID = os.environ.get("NOTION_FOLLOWERS_DATABASE_ID")
 NOTION_VERSION = "2022-06-28"
 
 
-def make_title(caption, limit=100):
-    """Robi z długiego opisu filmu krótki tytuł (Notion pozwala max 2000 znaków)."""
-    caption = (caption or "").strip()
-    first_line = caption.split("\n")[0]
-    # utnij przed pierwszym hashtagiem; jeśli opis zaczyna się od hashtagów, weź całą linijkę
-    title = first_line.split("#")[0].strip() or first_line
-    if not title:
-        return "Bez tytułu"
-    return title if len(title) <= limit else title[:limit - 1] + "…"
+NOTION_TOKEN_PAGE_ID = os.environ.get("NOTION_TOKEN_PAGE_ID")
+_token_block_id = None
 
 
-def get_access_token():
-    """Wymienia refresh_token na świeży access_token (ważny 24h)."""
+def _notion_headers():
+    return {
+        "Authorization": f"Bearer {NOTION_TOKEN}",
+        "Notion-Version": NOTION_VERSION,
+        "Content-Type": "application/json",
+    }
+
+
+def read_stored_token():
+    """Czyta aktualny refresh token ze strony w Notion (jeśli skonfigurowana)."""
+    global _token_block_id
+    if not NOTION_TOKEN_PAGE_ID:
+        return None
+    try:
+        url = f"https://api.notion.com/v1/blocks/{NOTION_TOKEN_PAGE_ID}/children"
+        resp = requests.get(url, headers=_notion_headers())
+        resp.raise_for_status()
+        for block in resp.json().get("results", []):
+            if block.get("type") == "paragraph":
+                _token_block_id = block["id"]
+                text = "".join(
+                    t.get("plain_text", "") for t in block["paragraph"]["rich_text"]
+                ).strip()
+                if text and not text.startswith("WKLEJ"):
+                    return text
+                return None
+        # strona bez akapitu — dodajemy pusty, żeby było gdzie zapisać token
+        resp = requests.patch(
+            url,
+            json={"children": [{"object": "block", "type": "paragraph",
+                                "paragraph": {"rich_text": []}}]},
+            headers=_notion_headers(),
+        )
+        resp.raise_for_status()
+        _token_block_id = resp.json()["results"][0]["id"]
+    except requests.RequestException as e:
+        print(f"Nie udało się odczytać tokenu z Notion: {e}")
+    return None
+
+
+def save_stored_token(token):
+    """Zapisuje aktualny refresh token na stronie w Notion."""
+    if not NOTION_TOKEN_PAGE_ID or not _token_block_id:
+        return
+    url = f"https://api.notion.com/v1/blocks/{_token_block_id}"
+    payload = {"paragraph": {"rich_text": [{"type": "text", "text": {"content": token}}]}}
+    for attempt in range(3):
+        try:
+            resp = requests.patch(url, json=payload, headers=_notion_headers())
+            resp.raise_for_status()
+            print("Zapisano aktualny refresh token w Notion.")
+            return
+        except requests.RequestException as e:
+            print(f"Próba {attempt + 1}/3 zapisu tokenu nie powiodła się: {e}")
+    print("UWAGA: nie udało się zapisać nowego tokenu. Jeśli następne uruchomienie "
+          "się nie powiedzie, zaloguj się ponownie przez setup_auth.py.")
+
+
+def _request_access_token(refresh_token):
     url = "https://open.tiktokapis.com/v2/oauth/token/"
     data = {
         "client_key": CLIENT_KEY,
         "client_secret": CLIENT_SECRET,
         "grant_type": "refresh_token",
-        "refresh_token": REFRESH_TOKEN,
+        "refresh_token": refresh_token,
     }
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     resp = requests.post(url, data=data, headers=headers)
-    resp.raise_for_status()
-    result = resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        resp.raise_for_status()
+        raise
 
-    if "access_token" not in result:
-        print("Odpowiedź TikToka nie zawiera access_token. Pełna odpowiedź:")
-        print(result)
-        raise SystemExit(1)
 
-    new_refresh_token = result.get("refresh_token")
-    if new_refresh_token and new_refresh_token != REFRESH_TOKEN:
-        print("UWAGA: TikTok wydał nowy refresh_token.")
-        print("Zaktualizuj sekret TIKTOK_REFRESH_TOKEN w GitHub na wartość:")
-        print(new_refresh_token)
+def get_access_token():
+    """Wymienia refresh_token na świeży access_token (ważny 24h).
 
-    return result["access_token"]
+    Najpierw próbuje tokenu zapisanego w Notion (zawsze najświeższy), a jeśli ten
+    nie działa — tokenu z sekretu GitHub. Nowy token TikToka zapisuje z powrotem w Notion.
+    """
+    stored = read_stored_token()
+    candidates = []
+    if stored:
+        candidates.append(stored)
+    if REFRESH_TOKEN and REFRESH_TOKEN != stored:
+        candidates.append(REFRESH_TOKEN)
+
+    last_error = None
+    for token in candidates:
+        result = _request_access_token(token)
+        if "access_token" in result:
+            new_token = result.get("refresh_token") or token
+            if new_token != stored:
+                save_stored_token(new_token)
+            return result["access_token"]
+        last_error = result
+
+    print("TikTok odrzucił refresh token. Zaloguj się ponownie (setup_auth.py) "
+          "i zaktualizuj sekret TIKTOK_REFRESH_TOKEN.")
+    if last_error:
+        print({k: v for k, v in last_error.items() if k != "log_id"})
+    raise SystemExit(1)
 
 
 def get_video_stats(access_token):
@@ -137,6 +207,14 @@ def update_notion_page(page_id, views, likes, comments, shares, duration=None):
     resp.raise_for_status()
 
 
+def short_title(title):
+    """Pierwsza linijka opisu, maks. 100 znaków (limit Notion to 2000)."""
+    first_line = (title or "").strip().split("\n")[0].strip()
+    if not first_line:
+        return "Bez tytułu"
+    return first_line if len(first_line) <= 100 else first_line[:97] + "..."
+
+
 def create_notion_page(title, post_url, publish_date, views, likes, comments, shares, duration=None):
     """Tworzy nowy wiersz w Content Calendar dla filmu, którego tam jeszcze nie było."""
     url = "https://api.notion.com/v1/pages"
@@ -148,7 +226,7 @@ def create_notion_page(title, post_url, publish_date, views, likes, comments, sh
     payload = {
         "parent": {"database_id": NOTION_DATABASE_ID},
         "properties": {
-            "Content name": {"title": [{"text": {"content": make_title(title)}}]},
+            "Content name": {"title": [{"text": {"content": short_title(title)}}]},
             "Status": {"status": {"name": "Opublikowane"}},
             "Data publikacji": {"date": {"start": publish_date}},
             "Post URL": {"url": post_url},
