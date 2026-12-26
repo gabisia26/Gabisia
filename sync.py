@@ -13,6 +13,7 @@ automatycznie wywoływał GitHub Actions co 3 dni.
 """
 
 import os
+import re
 import sys
 import datetime
 import requests
@@ -166,8 +167,15 @@ def get_follower_count(access_token):
     return data.get("data", {}).get("user", {}).get("follower_count")
 
 
-def find_notion_page(post_url):
-    """Szuka w bazie Notion strony, gdzie Post URL pasuje do podanego linku."""
+def extract_video_id(post_url, fallback=None):
+    """Wyciąga numer filmu z linku (…/video/1234567890). Nie zależy od nazwy konta."""
+    m = re.search(r"/video/(\d+)", post_url or "")
+    return m.group(1) if m else fallback
+
+
+def find_notion_page(video_id):
+    """Szuka w bazie Notion wiersza po NUMERZE filmu, a nie po całym linku
+    (link zmienia się, gdy zmienisz nazwę użytkownika na TikToku)."""
     url = f"https://api.notion.com/v1/databases/{NOTION_DATABASE_ID}/query"
     headers = {
         "Authorization": f"Bearer {NOTION_TOKEN}",
@@ -177,7 +185,7 @@ def find_notion_page(post_url):
     payload = {
         "filter": {
             "property": "Post URL",
-            "url": {"starts_with": post_url},
+            "url": {"contains": video_id},
         }
     }
     resp = requests.post(url, json=payload, headers=headers)
@@ -539,7 +547,7 @@ def main():
         comments = video.get("comment_count", 0)
         shares = video.get("share_count", 0)
 
-        page_id = find_notion_page(post_url)
+        page_id = find_notion_page(extract_video_id(post_url, video.get("id")))
 
         if page_id:
             update_notion_page(page_id, views, likes, comments, shares, video.get("duration"))
